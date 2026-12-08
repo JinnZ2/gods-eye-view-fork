@@ -1,0 +1,800 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { twoline2satrec } from 'satellite.js';
+import { composeCatalog, coreTools } from '../index.js';
+import {
+  findNextSatellitePass,
+  lookAnglesAt,
+} from '../../data/satellitePass.js';
+import {
+  noradIdFromSatnum,
+  parseTleText,
+  tleCatalogNumber,
+} from '../../sources/tle.js';
+
+// Element sets published for 1 January 2024.
+const TLE = `ISS (ZARYA)
+1 25544U 98067A   24001.50000000  .00016717  00000-0  30270-3 0  9994
+2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.50377579432414
+CSS (TIANHE)
+1 48274U 21035A   24001.50000000  .00020137  00000-0  24481-3 0  9993
+2 48274  41.4697 175.8913 0005643 312.8370 141.6893 15.61287398150000
+`;
+const CLOCK = { now: () => Date.UTC(2024, 0, 1, 12) };
+const satellites = (text = TLE, ok = true) => ({
+  calls: [],
+  async readGroup(group) {
+    this.calls.push(group);
+    return { ok, status: ok ? 200 : 503, text };
+  },
+});
+
+test('TLE text parses into named entries with catalog numbers', () => {
+  const entries = parseTleText(`${TLE}\nBROKEN\nnot a line\nnor this\n`);
+  assert.deepEqual(
+    entries.map((entry) => entry.name),
+    ['ISS (ZARYA)', 'CSS (TIANHE)'],
+  );
+  assert.equal(tleCatalogNumber(entries[0].line1), 25544);
+  assert.equal(tleCatalogNumber('1 xx'), null);
+});
+
+for (const missingLine of [1, 2]) {
+  test(`TLE parsing resumes after a set missing line ${missingLine}`, () => {
+    const sets = Array.from({ length: 8 }, (_, i) => {
+      const lines = TLE.trim().split('\n').slice(0, 3);
+      lines[0] = `SAT ${i}`;
+      return lines;
+    });
+    sets[1].splice(missingLine, 1);
+    const entries = parseTleText(sets.flat().join('\r\n'));
+    assert.deepEqual(
+      entries.map((entry) => entry.name),
+      ['SAT 0', 'SAT 2', 'SAT 3', 'SAT 4', 'SAT 5', 'SAT 6', 'SAT 7'],
+    );
+    assert.ok(
+      entries.every(
+        (entry) => entry.line1.startsWith('1 ') && entry.line2.startsWith('2 '),
+      ),
+    );
+  });
+}
+
+test('TLE parsing rejects pairs with mismatched catalog numbers and resumes', () => {
+  const text = `SAT A
+1 25544U 98067A   24001.50000000  .00016717  00000-0  30270-3 0  9994
+2 48274  41.4697 175.8913 0005643 312.8370 141.6893 15.61287398150000
+SAT B
+1 48274U 21035A   24001.50000000  .00020137  00000-0  24481-3 0  9993
+2 48274  41.4697 175.8913 0005643 312.8370 141.6893 15.61287398150000
+`;
+  const entries = parseTleText(text);
+  assert.deepEqual(
+    entries.map((entry) => entry.name),
+    ['SAT B'],
+  );
+  assert.equal(tleCatalogNumber(entries[0].line1), 48274);
+  assert.equal(tleCatalogNumber(entries[0].line2), 48274);
+});
+
+test('TLE parsing accepts matching Alpha-5 pairs and rejects mismatched Alpha-5 pairs', () => {
+  const text = `SAT MISMATCH
+1 A0000U 98067A   24001.50000000  .00016717  00000-0  30270-3 0  9994
+2 A0001  41.4697 175.8913 0005643 312.8370 141.6893 15.61287398150000
+SAT ALPHA5
+1 A0000U 98067A   24001.50000000  .00016717  00000-0  30270-3 0  9994
+2 A0000  41.4697 175.8913 0005643 312.8370 141.6893 15.61287398150000
+`;
+  const entries = parseTleText(text);
+  assert.deepEqual(
+    entries.map((entry) => entry.name),
+    ['SAT ALPHA5'],
+  );
+  assert.equal(tleCatalogNumber(entries[0].line1), 100000);
+  assert.equal(tleCatalogNumber(entries[0].line2), 100000);
+});
+
+test('TLE parsing rejects a pair whose catalog fields are malformed and resumes', () => {
+  // Read as digits up to the first non-digit, both fields would be 2554.
+  const text = `SAT MALFORMED
+1 2554AU 98067A   24001.50000000  .00016717  00000-0  30270-3 0  9994
+2 2554B  51.6416 247.4627 0006703 130.5360 325.0288 15.50377579432414
+SAT HALF MALFORMED
+1 2554AU 98067A   24001.50000000  .00016717  00000-0  30270-3 0  9994
+2 02554  51.6416 247.4627 0006703 130.5360 325.0288 15.50377579432414
+${TLE}`;
+  assert.deepEqual(
+    parseTleText(text).map((entry) => entry.name),
+    ['ISS (ZARYA)', 'CSS (TIANHE)'],
+  );
+});
+
+test('Alpha-5 catalog numbers decode, skipping I and O', () => {
+  for (const [field, id] of [
+    ['A0000', 100000],
+    ['A0404', 100404],
+    ['H9999', 179999],
+    ['J0000', 180000],
+    ['N9999', 229999],
+    ['P0000', 230000],
+    ['T0449', 270449],
+    ['Z9999', 339999],
+  ]) {
+    assert.equal(noradIdFromSatnum(field), id, field);
+    assert.equal(tleCatalogNumber(`1 ${field}U`), id, field);
+  }
+});
+
+test('a digit catalog field reads as it did before', () => {
+  assert.equal(noradIdFromSatnum('25544'), 25544);
+  assert.equal(noradIdFromSatnum('00404'), 404);
+  assert.equal(noradIdFromSatnum('  404'), 404);
+  assert.equal(tleCatalogNumber('1 25544U'), 25544);
+  assert.equal(tleCatalogNumber('1   404U'), 404);
+  // An OMM satrec carries the number unpadded, past five digits.
+  assert.equal(noradIdFromSatnum('100000'), 100000);
+});
+
+test('a malformed catalog field is no number', () => {
+  for (const field of [
+    'I0000',
+    'O0000',
+    'a0404',
+    'A00',
+    '2554A',
+    '255 4',
+    '-1234',
+    '0x1F0',
+    '1.5',
+    '1e3',
+    '',
+    '     ',
+  ]) {
+    assert.ok(Number.isNaN(noradIdFromSatnum(field)), JSON.stringify(field));
+    assert.equal(
+      tleCatalogNumber(`1 ${field.padEnd(5)}U`),
+      null,
+      JSON.stringify(field),
+    );
+  }
+  assert.ok(Number.isNaN(noradIdFromSatnum(undefined)));
+});
+
+test('a satellite numbered above 99999 keeps its number and is found by it', async () => {
+  // The ISS set with its catalog field in Alpha-5: A0000 is 100000.
+  const text = TLE.replaceAll('25544', 'A0000');
+  const [iss] = parseTleText(text);
+  const { satnum } = twoline2satrec(iss.line1, iss.line2);
+  assert.ok(Number.isNaN(Number(satnum))); // what the catalog builders used
+  assert.equal(noradIdFromSatnum(satnum), 100000);
+  const catalog = composeCatalog({
+    tools: coreTools,
+    services: { satellites: satellites(text), clock: CLOCK },
+  });
+  const result = await catalog.call('next_satellite_pass', {
+    location: { lat: 40.7, lon: -74 },
+    satellite: '100000',
+  });
+  assert.equal(result.data.satellite, 'ISS (ZARYA)');
+  assert.equal(result.data.norad, 100000);
+});
+
+test('the next pass defaults to the ISS and reports times, peak and direction', async () => {
+  const catalog = composeCatalog({
+    tools: coreTools,
+    services: { satellites: satellites(), clock: CLOCK },
+  });
+  const result = await catalog.call('next_satellite_pass', {
+    location: { lat: 40.7, lon: -74 },
+  });
+  const { pass } = result.data;
+  assert.equal(result.data.satellite, 'ISS (ZARYA)');
+  assert.equal(result.data.norad, 25544);
+  assert.ok(Date.parse(pass.rise) >= CLOCK.now());
+  assert.ok(Date.parse(pass.rise) < Date.parse(pass.peak));
+  assert.ok(Date.parse(pass.peak) < Date.parse(pass.set));
+  assert.ok(pass.max_elevation_deg >= 10 && pass.max_elevation_deg <= 90);
+  assert.match(pass.rise_direction, /^[NESW]{1,3}$/);
+  assert.match(
+    result.summary,
+    new RegExp(
+      `^ISS \\(ZARYA\\) next rises over 40.7000, -74.0000 at ${pass.rise} in the ${pass.rise_direction}, peaking at \\d+°`,
+    ),
+  );
+});
+
+test('satellites are matched by name or catalog number, in any group but Starlink', async () => {
+  const source = satellites();
+  const catalog = composeCatalog({
+    tools: coreTools,
+    services: { satellites: source, clock: CLOCK },
+  });
+  const byName = await catalog.call('next_satellite_pass', {
+    location: { lat: 0, lon: 0 },
+    satellite: 'tianhe',
+  });
+  assert.equal(byName.data.norad, 48274);
+  assert.ok(source.calls.length > 2);
+  assert.ok(!source.calls.includes('starlink'), 'Starlink is not read');
+  source.calls.length = 0;
+  const byNumber = await catalog.call('next_satellite_pass', {
+    location: { lat: 0, lon: 0 },
+    satellite: '48274',
+    group: 'visual',
+  });
+  assert.equal(byNumber.data.satellite, 'CSS (TIANHE)');
+  assert.deepEqual(source.calls, ['visual']);
+  await assert.rejects(
+    catalog.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      satellite: 'Hubble',
+    }),
+    /No satellite matching "Hubble" is in any group/,
+  );
+  await assert.rejects(
+    catalog.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      group: 'dense',
+    }),
+    /must be one of/,
+  );
+});
+
+// The ISS's element set under another name and number, moved along its orbit
+// by `anomaly` degrees, or turned at `motion` revolutions a day.
+function elementSet(name, norad, { anomaly, motion } = {}) {
+  const [, line1, line2] = TLE.split('\n');
+  const id = String(norad).padStart(5, '0');
+  let second = `2 ${id}${line2.slice(7)}`;
+  if (anomaly !== undefined)
+    second = `${second.slice(0, 43)}${anomaly.toFixed(4).padStart(8)}${second.slice(51)}`;
+  if (motion !== undefined)
+    second = `${second.slice(0, 52)}${motion.toFixed(8).padStart(11)}${second.slice(63)}`;
+  return `${name}\n1 ${id}${line1.slice(7)}\n${second}\n`;
+}
+const GROUPED = {
+  stations: TLE,
+  resource:
+    elementSet('SENTINEL-2A', 40697, { anomaly: 10 }) +
+    elementSet('SENTINEL-2B', 42063, { anomaly: 200 }) +
+    elementSet('LANDSAT 9', 49260, { anomaly: 100 }),
+  galileo:
+    elementSet('GSAT0101 (GALILEO-PFM)', 37846, { anomaly: 50 }) +
+    elementSet('GSAT0102 (GALILEO-FM2)', 37847, { anomaly: 250 }),
+  geo: elementSet('INTELSAT 901', 26824, { motion: 1.0027 }),
+};
+const grouped = (failing = []) => ({
+  calls: [],
+  async readGroup(group) {
+    this.calls.push(group);
+    if (failing.includes(group)) return { ok: false, status: 503, text: '' };
+    return { ok: true, status: 200, text: GROUPED[group] ?? '' };
+  },
+});
+const passOf = (services, args) =>
+  composeCatalog({ tools: coreTools, services }).call('next_satellite_pass', {
+    location: { lat: 40.7, lon: -74 },
+    ...args,
+  });
+const byRise = (a, b) => Date.parse(a.pass.rise) - Date.parse(b.pass.rise);
+
+test('a name several satellites share, a constellation or a category gives the one that rises first', async () => {
+  const services = { satellites: grouped(), clock: CLOCK };
+  const each = {};
+  for (const norad of [40697, 42063, 49260])
+    each[norad] = (await passOf(services, { satellite: String(norad) })).data;
+  const sentinel = await passOf(services, { satellite: 'Sentinel-2' });
+  const first = [each[40697], each[42063]].sort(byRise)[0];
+  assert.equal(sentinel.data.norad, first.norad);
+  assert.equal(sentinel.data.searched, 2);
+  assert.deepEqual(sentinel.data.pass, first.pass, 'its whole pass');
+  assert.match(sentinel.summary, /\(the first of 2 satellites\)/);
+  for (const spelling of ['sentinel 2', 'SENTINEL2', 'sentinel-2b'])
+    assert.ok(
+      [40697, 42063].includes(
+        (await passOf(services, { satellite: spelling })).data.norad,
+      ),
+      spelling,
+    );
+  assert.equal(
+    (await passOf(services, { satellite: 'sentinel-2b' })).data.searched,
+    1,
+  );
+  const galileo = await passOf(services, { satellite: 'Galileo' });
+  assert.equal(galileo.data.searched, 2);
+  assert.match(galileo.data.satellite, /^GSAT010[12]/);
+  const imaging = await passOf(services, { category: 'imaging' });
+  assert.equal(imaging.data.searched, 3);
+  assert.equal(imaging.data.norad, Object.values(each).sort(byRise)[0].norad);
+});
+
+test('a satellite in a high orbit is never the first of a category to rise', async () => {
+  const services = { satellites: grouped(), clock: CLOCK };
+  const telecom = await passOf(services, { category: 'telecom' });
+  assert.equal(telecom.data.searched, 2, 'the two Galileo, not the GEO one');
+  const geoOnly = { satellites: grouped(['galileo']), clock: CLOCK };
+  await assert.rejects(
+    passOf(geoOnly, { category: 'telecom' }),
+    /No satellite in the telecom category passes over a place/,
+  );
+  assert.equal(
+    (await passOf(services, { satellite: 'Intelsat 901' })).data.norad,
+    26824,
+    'by name it is still found',
+  );
+});
+
+test('a name not in the group asked for is looked for in the others; a failed group is skipped', async () => {
+  const source = grouped(['weather', 'planet']);
+  const services = { satellites: source, clock: CLOCK };
+  const found = await passOf(services, {
+    satellite: 'Landsat 9',
+    group: 'stations',
+  });
+  assert.equal(found.data.norad, 49260);
+  assert.equal(source.calls[0], 'stations');
+  assert.ok(source.calls.includes('resource'));
+  const down = {
+    satellites: grouped(['resource', 'weather', 'planet', 'sar', 'classified']),
+    clock: CLOCK,
+  };
+  await assert.rejects(
+    passOf(down, { category: 'imaging' }),
+    (error) => error.code === 'unavailable',
+  );
+});
+
+test('a satellite already overhead is not the first to rise among several', async () => {
+  const services = { satellites: grouped(), clock: CLOCK };
+  const lone = (await passOf(services, { satellite: '40697' })).data.pass;
+  const during = {
+    satellites: grouped(),
+    clock: { now: () => Date.parse(lone.peak) },
+  };
+  const alone = await passOf(during, { satellite: '40697' });
+  assert.equal(alone.data.pass.rise, lone.peak, 'asked alone: overhead now');
+  const among = await passOf(during, { satellite: 'Sentinel-2' });
+  assert.ok(Date.parse(among.data.pass.rise) > Date.parse(lone.set));
+});
+
+test('a pass that never comes is a normal answer, and catalog failures are unavailable', async () => {
+  const catalog = composeCatalog({
+    tools: coreTools,
+    services: { satellites: satellites(), clock: CLOCK },
+  });
+  // The ISS orbit is inclined 51.6°, so it never rises 10° above the pole.
+  const none = await catalog.call('next_satellite_pass', {
+    location: { lat: 89.9, lon: 0 },
+    hours: 6,
+  });
+  assert.equal(none.data.pass, null);
+  assert.equal(
+    none.summary,
+    'ISS (ZARYA) has no pass over 89.9000, 0.0000 in the next 6 hours.',
+  );
+  const down = composeCatalog({
+    tools: coreTools,
+    services: { satellites: satellites('', false), clock: CLOCK },
+  });
+  await assert.rejects(
+    down.call('next_satellite_pass', { location: { lat: 0, lon: 0 } }),
+    (error) => error.code === 'unavailable' && /HTTP 503/.test(error.message),
+  );
+});
+
+test('satellites overhead are those above the elevation, highest first', async () => {
+  const source = satellites();
+  const services = { satellites: source, clock: CLOCK };
+  const catalog = composeCatalog({ tools: coreTools, services });
+  const pass = (
+    await catalog.call('next_satellite_pass', {
+      location: { lat: 40.7, lon: -74 },
+    })
+  ).data.pass;
+  const atPeak = {
+    satellites: source,
+    clock: { now: () => Date.parse(pass.peak) },
+  };
+  const overhead = await composeCatalog({
+    tools: coreTools,
+    services: atPeak,
+  }).call('satellites_overhead', {
+    location: { lat: 40.7, lon: -74 },
+  });
+  assert.equal(overhead.data.rows[0].name, 'ISS (ZARYA)');
+  assert.ok(
+    Math.abs(overhead.data.rows[0].elevation_deg - pass.max_elevation_deg) < 1,
+  );
+  assert.equal(overhead.data.at, pass.peak);
+  const strict = await composeCatalog({
+    tools: coreTools,
+    services: atPeak,
+  }).call('satellites_overhead', {
+    location: { lat: 40.7, lon: -74 },
+    min_elevation_deg: 90,
+  });
+  assert.equal(strict.data.total, 0);
+  assert.match(
+    strict.summary,
+    /^0 satellites from the stations group are at least 90° above/,
+  );
+});
+
+test('satellite azimuths that round to 360 read as 0', async () => {
+  const catalog = composeCatalog({
+    tools: coreTools,
+    services: { satellites: satellites(), clock: CLOCK },
+  });
+  // At these points the ISS's raw azimuths fall just below 360°; check that
+  // first so the test cannot pass on a raw value near 0.
+  const [, line1, line2] = TLE.split('\n');
+  const iss = twoline2satrec(line1, line2);
+  const nearNorth = (deg) => deg > 359.5 && deg < 360;
+  const rawPass = findNextSatellitePass({
+    satrec: iss,
+    latDeg: 10,
+    lonDeg: 30,
+    fromMs: CLOCK.now(),
+  });
+  assert.ok(nearNorth(rawPass.riseAzDeg), `rise ${rawPass.riseAzDeg}°`);
+  const rawLook = lookAnglesAt(iss, CLOCK.now(), 39.25, 65.75);
+  assert.ok(nearNorth(rawLook.azDeg), `azimuth ${rawLook.azDeg}°`);
+  const pass = await catalog.call('next_satellite_pass', {
+    location: { lat: 10, lon: 30 },
+  });
+  assert.equal(pass.data.pass.rise_azimuth_deg, 0);
+  assert.equal(pass.data.pass.rise_direction, 'N');
+  const overhead = await catalog.call('satellites_overhead', {
+    location: { lat: 39.25, lon: 65.75 },
+  });
+  assert.equal(overhead.data.rows[0].name, 'ISS (ZARYA)');
+  assert.equal(overhead.data.rows[0].azimuth_deg, 0);
+});
+
+test('stale orbit and launch data are reported', async () => {
+  const stale = {
+    readGroup: async () => ({ ok: true, status: 200, text: TLE, stale: true }),
+  };
+  const catalog = composeCatalog({
+    tools: coreTools,
+    services: {
+      satellites: stale,
+      clock: CLOCK,
+      launches: {
+        getLaunchSnapshot: async () => ({ payload: [], stale: true }),
+      },
+    },
+  });
+  const overhead = await catalog.call('satellites_overhead', {
+    location: { lat: 0, lon: 0 },
+  });
+  assert.equal(overhead.data.stale, true);
+  assert.match(overhead.summary, /\(orbit data may be stale\)\.$/);
+  const launches = await catalog.call('get_recent_launches', {});
+  assert.equal(launches.data.stale, true);
+  assert.match(launches.summary, /\(data may be stale\)\.$/);
+});
+
+test('satellite and launch sources read the proxies stale markers', async () => {
+  const { createSatelliteSource } =
+    await import('../../layers/satellites/source.js');
+  const { createLaunchSource } =
+    await import('../../layers/launches/source.js');
+  const satellites = createSatelliteSource({
+    fetchImpl: async () =>
+      new Response(TLE, { headers: { 'x-tle-cache': 'STALE-ERROR' } }),
+  });
+  assert.equal((await satellites.readGroup('stations')).stale, true);
+  const launches = createLaunchSource({
+    fetchImpl: async () =>
+      Response.json([], { headers: { 'X-GEV-Cache': 'STALE-ERROR' } }),
+  });
+  assert.deepEqual(await launches.getLaunchSnapshot(), {
+    payload: [],
+    stale: true,
+  });
+  const { getLaunches } = launches;
+  assert.deepEqual(await getLaunches(), []);
+});
+
+const passesOf = (services, args) =>
+  composeCatalog({ tools: coreTools, services }).call('satellite_passes', {
+    location: { lat: 40.7, lon: -74 },
+    ...args,
+  });
+
+test('satellite passes lists each imaging satellite once each side: its next pass coming up, its last one recent', async () => {
+  const services = { satellites: grouped(), clock: CLOCK };
+  const { data, summary } = await passesOf(services, {});
+  assert.equal(
+    data.searched,
+    3,
+    'the three imaging satellites, high orbits left out',
+  );
+  const now = CLOCK.now();
+  const rises = data.upcoming.rows.map((row) => Date.parse(row.rise));
+  assert.deepEqual(
+    rises,
+    [...rises].sort((a, b) => a - b),
+    'soonest first',
+  );
+  const sets = data.recent.rows.map((row) => Date.parse(row.set));
+  assert.deepEqual(
+    sets,
+    [...sets].sort((a, b) => b - a),
+    'latest first',
+  );
+  for (const row of data.upcoming.rows) assert.ok(Date.parse(row.set) >= now);
+  for (const row of data.recent.rows) assert.ok(Date.parse(row.set) < now);
+  assert.equal(
+    new Set(data.upcoming.rows.map((row) => row.norad)).size,
+    data.upcoming.rows.length,
+    'one row per satellite',
+  );
+  const [row] = data.upcoming.rows;
+  assert.equal(row.category, 'imaging');
+  assert.ok(row.passes >= 1);
+  assert.ok(row.max_elevation_deg >= 10);
+  assert.match(row.rise_direction, /^[NESW]{1,3}$/);
+  assert.ok(
+    row.track.length > 10 &&
+      row.track.every(
+        ([lon, lat]) => Number.isFinite(lon) && Math.abs(lat) <= 90,
+      ),
+  );
+  assert.match(summary, /of 3 satellites in the imaging category can image/);
+  for (const each of [...data.upcoming.rows, ...data.recent.rows]) {
+    assert.ok(['swath', 'reach'].includes(each.coverage), each.coverage);
+    assert.ok(each.sun_elevation_deg >= 5, 'optical passes in daylight only');
+    assert.match(each.sensor, /Sentinel-2|Landsat/);
+    assert.match(each.constellation, /^(Sentinel-2|Landsat)$/);
+    assert.ok(Number.isFinite(each.off_nadir_deg));
+    assert.ok(Date.parse(each.rise) <= Date.parse(each.closest));
+    assert.ok(Date.parse(each.closest) <= Date.parse(each.set) + 1000);
+  }
+  assert.equal(Date.parse(data.window.now), now);
+  assert.equal(data.edge_only, 0, 'push-broom sensors have no edge');
+});
+
+test('satellite passes keeps to the window, the name and the row limit asked for', async () => {
+  const services = { satellites: grouped(), clock: CLOCK };
+  const sentinels = await passesOf(services, {
+    satellite: 'Sentinel-2',
+    category: 'imaging',
+  });
+  assert.equal(sentinels.data.searched, 2);
+  const ahead = await passesOf(services, { hours_back: 0, hours_ahead: 6 });
+  assert.equal(ahead.data.recent.total, 0);
+  const limit = Date.parse(ahead.data.window.to);
+  for (const row of ahead.data.upcoming.rows)
+    assert.ok(Date.parse(row.rise) <= limit);
+  const one = await passesOf(services, { limit: 1 });
+  assert.equal(one.data.upcoming.rows.length, 1);
+  assert.ok(one.data.upcoming.total >= 1);
+  await assert.rejects(
+    passesOf(services, { satellite: 'No Such Bird', category: 'imaging' }),
+    /No satellite matching/,
+  );
+});
+
+test('satellite passes lists low-orbit satellites only: a high one stays up for hours, so it has no passes', async () => {
+  const high = elementSet('ARKTIKA-M 1', 41105, { motion: 2.006 });
+  const services = {
+    satellites: {
+      async readGroup(group) {
+        return {
+          ok: true,
+          status: 200,
+          text: group === 'weather' ? high : (GROUPED[group] ?? ''),
+        };
+      },
+    },
+    clock: CLOCK,
+  };
+  const { data } = await passesOf(services, {});
+  assert.equal(data.searched, 3, 'the three low-orbit imaging satellites');
+  assert.ok(
+    ![...data.upcoming.rows, ...data.recent.rows].some(
+      (row) => row.norad === 41105,
+    ),
+  );
+  await assert.rejects(
+    passesOf(services, { satellite: 'Arktika-M 1' }),
+    /Arktika-M 1 is not in low Earth orbit/,
+  );
+});
+
+test('satellite passes: "all" adds dark passes and satellites with no sensor data; a shape’s size widens what counts', async () => {
+  const unknown = elementSet('NONAME-1', 99001, { anomaly: 50 });
+  const services = {
+    satellites: {
+      async readGroup(group) {
+        return {
+          ok: true,
+          status: 200,
+          text: group === 'planet' ? unknown : (GROUPED[group] ?? ''),
+        };
+      },
+    },
+    clock: CLOCK,
+  };
+  const imaging = await passesOf(services, { hours_back: 48, hours_ahead: 48 });
+  assert.equal(imaging.data.searched, 3);
+  assert.equal(imaging.data.without_sensor_data, 1);
+  const all = await passesOf(services, {
+    show: 'all',
+    hours_back: 48,
+    hours_ahead: 48,
+  });
+  assert.equal(all.data.searched, 4);
+  const rows = [...all.data.upcoming.rows, ...all.data.recent.rows];
+  const named = rows.filter((row) => row.satellite === 'NONAME-1');
+  assert.ok(
+    named.length > 0 &&
+      named.every(
+        (row) =>
+          row.coverage === 'overhead' &&
+          row.sensor === null &&
+          row.max_elevation_deg >= 10,
+      ),
+  );
+  assert.ok(
+    rows.some(
+      (row) => /-dark$/.test(row.coverage) || row.coverage === 'overhead',
+    ),
+    'dark or overhead-only passes show with all',
+  );
+  const wide = await passesOf(services, {
+    radius_km: 400,
+    hours_back: 48,
+    hours_ahead: 48,
+  });
+  const count = (result) =>
+    result.data.upcoming.total + result.data.recent.total;
+  assert.ok(count(wide) >= count(imaging));
+  for (const row of wide.data.upcoming.rows)
+    assert.equal(row.edge_km, Math.max(0, row.closest_km - 400), 'near edge');
+  const sum = (result) =>
+    Object.values(result.data.upcoming.coverage).reduce((a, b) => a + b, 0);
+  assert.equal(sum(wide), wide.data.upcoming.total);
+  // None of them with sensor data: listed by how high they rise, and said so.
+  const bare = await passesOf(services, { satellite: 'NONAME-1' });
+  assert.equal(bare.data.show, 'all');
+  assert.equal(bare.data.no_sensor_data, true);
+  assert.equal(bare.data.searched, 1);
+});
+
+test('a classified satellite from the amateur observers is found by name and in its own category', async () => {
+  // The ISS orbit under another name and number, served only by `classified`.
+  const usa = TLE.split('\n')
+    .slice(0, 3)
+    .join('\n')
+    .replace('ISS (ZARYA)', 'USA 224')
+    .replaceAll('25544', '37348');
+  const source = {
+    calls: [],
+    async readGroup(group) {
+      this.calls.push(group);
+      return group === 'classified'
+        ? { ok: true, status: 200, text: usa }
+        : { ok: true, status: 200, text: TLE };
+    },
+  };
+  const catalog = composeCatalog({
+    tools: coreTools,
+    services: { satellites: source, clock: CLOCK },
+  });
+  const byName = await catalog.call('next_satellite_pass', {
+    location: { lat: 0, lon: 0 },
+    satellite: 'USA 224',
+  });
+  assert.equal(byName.data.norad, 37348);
+  assert.ok(source.calls.includes('classified'));
+  source.calls.length = 0;
+  const byGroup = await catalog.call('next_satellite_pass', {
+    location: { lat: 0, lon: 0 },
+    satellite: 'USA 224',
+    group: 'classified',
+  });
+  assert.equal(byGroup.data.norad, 37348);
+  assert.ok(source.calls.includes('classified'));
+  source.calls.length = 0;
+  // Imaging no longer holds it: this catalog has no imaging satellite left.
+  await assert.rejects(
+    catalog.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'imaging',
+    }),
+    /No satellite in the imaging category/,
+  );
+  assert.ok(!source.calls.includes('classified'), 'imaging does not read it');
+  source.calls.length = 0;
+  const byCategory = await catalog.call('next_satellite_pass', {
+    location: { lat: 0, lon: 0 },
+    category: 'classified',
+  });
+  assert.ok(source.calls.includes('classified'));
+  assert.equal(byCategory.data.norad, 37348);
+
+  // One a CelesTrak group carries too is that group's, as on the globe.
+  const both = composeCatalog({
+    tools: coreTools,
+    services: {
+      satellites: {
+        async readGroup(group) {
+          return {
+            ok: true,
+            status: 200,
+            text: group === 'classified' || group === 'geo' ? usa : TLE,
+          };
+        },
+      },
+      clock: CLOCK,
+    },
+  });
+  await assert.rejects(
+    both.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'classified',
+    }),
+    /No satellite in the classified category/,
+  );
+
+  // Their rocket bodies are debris, not classified, in the category too.
+  const rocket = usa.replace('USA 224', 'USA 224 r');
+  const withRocket = composeCatalog({
+    tools: coreTools,
+    services: {
+      satellites: {
+        async readGroup(group) {
+          return {
+            ok: true,
+            status: 200,
+            text: group === 'classified' ? rocket : TLE,
+          };
+        },
+      },
+      clock: CLOCK,
+    },
+  });
+  await assert.rejects(
+    withRocket.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'classified',
+      satellite: 'USA 224',
+    }),
+    /No satellite matching "USA 224" is in the classified category/,
+  );
+
+  // A name in the category is looked up among the observers' alone.
+  await assert.rejects(
+    catalog.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'classified',
+      satellite: 'ISS',
+    }),
+    /No satellite matching "ISS" is in the classified category/,
+  );
+
+  // Their catalog down is an outage, not an empty sky.
+  const down = composeCatalog({
+    tools: coreTools,
+    services: {
+      satellites: {
+        async readGroup(group) {
+          return group === 'classified'
+            ? { ok: false, status: 502, text: '' }
+            : { ok: true, status: 200, text: TLE };
+        },
+      },
+      clock: CLOCK,
+    },
+  });
+  await assert.rejects(
+    down.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'classified',
+    }),
+    /classified satellite catalog is unavailable/,
+  );
+});
